@@ -1,0 +1,184 @@
+# Loki Log Read-back Composite Action
+#
+# Queries Loki for logs from a specific CI run and outputs them as a
+# job summary. Designed for Rogue Squadron (wil-isaacs/flopstr) CI pipelines
+# to debug failed runs without digging through raw GitHub Actions UI.
+#
+# Architecture (Option C — Hybrid):
+#   - Application telemetry:  .NET → OTLP → otlp.choreblr.com (otelcol → Loki)
+#   - Raw CI stdout:          promtail (on k3s nodes) → Loki (namespace=devinfra or ci labels)
+#   This action queries the raw CI stdout path (promtail-shipped logs).
+#
+# Usage:
+#   - name: Fetch CI logs from Loki
+#     uses: admin/dev-infra/.github/actions/loki-log-readback@main
+#     with:
+#       loki_token: ${{ secrets.LOKI_READ_TOKEN }}
+#       run_id: ${{ github.run_id }}
+#       job_name: ${{ github.job }}
+#       time_range: "1h"
+
+name: Loki Log Read-back
+description: >
+  Queries Loki for CI run logs (raw stdout shipped by promtail) and outputs
+  them as a job summary. Use LOKI_READ_TOKEN repo secret for auth.
+
+inputs:
+  loki_token:
+    description: Bearer token for loki.choreblr.com (LOKI_READ_TOKEN secret)
+    required: true
+  run_id:
+    description: GitHub Actions run ID to filter logs by
+    required: false
+    default: ${{ github.run_id }}
+  job_name:
+    description: Job name to filter logs (optional — omit for all jobs in run)
+    required: false
+    default: ""
+  time_range:
+    description: >
+      How far back to look for logs (e.g. "1h", "30m", "2h").
+      Should cover the expected max run duration.
+    required: false
+    default: "2h"
+  loki_url:
+    description: Loki external URL (override for testing)
+    required: false
+    default: "https://loki.choreblr.com"
+  max_lines:
+    description: Maximum number of log lines to fetch
+    required: false
+    default: "500"
+
+outputs:
+  log_lines:
+    description: Number of log lines retrieved
+    value: ${{ steps.fetch.outputs.log_lines }}
+  summary_url:
+    description: URL to the full job summary
+    value: ${{ steps.summary.outputs.summary_url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch logs from Loki
+      id: fetch
+      shell: bash
+      env:
+        LOKI_TOKEN: ${{ inputs.loki_token }}
+        LOKI_URL: ${{ inputs.loki_url }}
+        RUN_ID: ${{ inputs.run_id }}
+        JOB_NAME: ${{ inputs.job_name }}
+        TIME_RANGE: ${{ inputs.time_range }}
+        MAX_LINES: ${{ inputs.max_lines }}
+      run: |
+        set -euo pipefail
+
+        # Build the LogQL query.
+        # Promtail ships GitHub Actions runner logs with labels:
+        #   namespace=devinfra, pod=<runner-pod>, container=runner
+        # OTEL resource attributes added by the .NET app include:
+        #   github_run_id, github_job
+        #
+        # Query raw CI stdout (promtail path): filter by run_id in log content
+        # since GitHub Actions runner logs include "##[group]" and job metadata.
+
+        if [ -n "$JOB_NAME" ]; then
+          QUERY='{namespace="devinfra"} |= "'"$RUN_ID"'" |= "'"$JOB_NAME"'"'
+        else
+          QUERY='{namespace="devinfra"} |= "'"$RUN_ID"'"'
+        fi
+
+        # Convert time range to nanoseconds for Loki API
+        NOW_NS=$(date +%s%N)
+        case "$TIME_RANGE" in
+          *h) SECONDS_BACK=$(( ${TIME_RANGE%h} * 3600 ));;
+          *m) SECONDS_BACK=$(( ${TIME_RANGE%m} * 60 ));;
+          *)  SECONDS_BACK=7200;;
+        esac
+        START_NS=$(( NOW_NS - SECONDS_BACK * 1000000000 ))
+
+        echo "Querying Loki for run_id=$RUN_ID, job='$JOB_NAME'"
+        echo "Query: $QUERY"
+        echo "Range: last $TIME_RANGE"
+
+        HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" \
+          -H "Authorization: Bearer $LOKI_TOKEN" \
+          -G \
+          --data-urlencode "query=$QUERY" \
+          --data-urlencode "start=${START_NS}" \
+          --data-urlencode "end=${NOW_NS}" \
+          --data-urlencode "limit=${MAX_LINES}" \
+          --data-urlencode "direction=forward" \
+          "${LOKI_URL}/loki/api/v1/query_range" 2>&1)
+
+        HTTP_BODY=$(echo "$HTTP_RESPONSE" | head -n -1)
+        HTTP_CODE=$(echo "$HTTP_RESPONSE" | tail -n 1)
+
+        if [ "$HTTP_CODE" != "200" ]; then
+          echo "::warning::Loki query returned HTTP $HTTP_CODE"
+          echo "Response: $HTTP_BODY"
+          echo "log_lines=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Parse and write log lines to a temp file
+        LOG_FILE="${RUNNER_TEMP}/loki-logs-${RUN_ID}.txt"
+        echo "$HTTP_BODY" | python3 -c "
+        import sys, json
+        data = json.load(sys.stdin)
+        results = data.get('data', {}).get('result', [])
+        lines = []
+        for stream in results:
+          for ts, msg in stream.get('values', []):
+            lines.append(msg)
+        lines.sort()
+        print('\n'.join(lines))
+        " > "$LOG_FILE" 2>/dev/null || echo "$HTTP_BODY" > "$LOG_FILE"
+
+        LINE_COUNT=$(wc -l < "$LOG_FILE" | tr -d ' ')
+        echo "Retrieved $LINE_COUNT log lines"
+        echo "log_lines=$LINE_COUNT" >> "$GITHUB_OUTPUT"
+        echo "LOG_FILE=$LOG_FILE" >> "$GITHUB_ENV"
+
+    - name: Write job summary
+      id: summary
+      if: always()
+      shell: bash
+      env:
+        RUN_ID: ${{ inputs.run_id }}
+        JOB_NAME: ${{ inputs.job_name }}
+        TIME_RANGE: ${{ inputs.time_range }}
+        LOG_LINES: ${{ steps.fetch.outputs.log_lines }}
+      run: |
+        LOG_FILE="${RUNNER_TEMP}/loki-logs-${RUN_ID}.txt"
+
+        {
+          echo "## 📋 Loki Log Read-back"
+          echo ""
+          echo "| Field | Value |"
+          echo "|-------|-------|"
+          echo "| Run ID | \`$RUN_ID\` |"
+          echo "| Job | \`${JOB_NAME:-all}\` |"
+          echo "| Time range | last $TIME_RANGE |"
+          echo "| Lines retrieved | $LOG_LINES |"
+          echo ""
+
+          if [ -f "$LOG_FILE" ] && [ "$LOG_LINES" -gt 0 ]; then
+            echo "<details>"
+            echo "<summary>View $LOG_LINES log lines</summary>"
+            echo ""
+            echo '```'
+            cat "$LOG_FILE"
+            echo '```'
+            echo ""
+            echo "</details>"
+          else
+            echo "> ℹ️ No logs found. Check that:"
+            echo "> - The run_id is correct"
+            echo "> - The time_range covers the run duration"
+            echo "> - Promtail is running on the runner node"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        echo "summary_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" >> "$GITHUB_OUTPUT"
